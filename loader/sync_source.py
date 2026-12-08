@@ -55,11 +55,13 @@ BATCH = int(env("SYNC_BATCH", "5000"))
 # Emit a progress line roughly every this many rows while copying a (large) table.
 PROGRESS_EVERY = int(env("SYNC_PROGRESS_EVERY", "50000"))
 # Change-timestamp columns, most-recent-wins: *_updated/*_changed catch edits, *_created inserts.
-# Two naming conventions appear in consolidated_db: the OpenMRS audit columns (date_*) on the
-# *_openmrs / dimension tables, and created_at/updated_at on the derived tables (notably
-# national_fingerprint_mapping — the biometric fpnid/statut feed). Both must be recognised, or a
-# table that only has created_at/updated_at is mis-read as static and never re-syncs.
-CHANGE_COLS = ("date_updated", "date_changed", "date_created", "updated_at", "created_at")
+# Three naming conventions appear in consolidated_db: the OpenMRS audit columns (date_*) on the
+# *_openmrs / dimension tables, created_at/updated_at on national_fingerprint_mapping (the biometric
+# fpnid/statut feed), and last_updated_date/date_inserted on the iSantePlus derived tables
+# (patient_isanteplus, patient_prescription, diagnosis). All must be recognised, or an edit recorded
+# only in an unrecognised column is never copied.
+CHANGE_COLS = ("date_updated", "date_changed", "date_created", "updated_at", "created_at",
+               "last_updated_date", "date_inserted")
 EPOCH = "1970-01-01 00:00:00"
 
 # Tables the SQLMesh models read — taken from external_models.yaml so it stays in lockstep.
