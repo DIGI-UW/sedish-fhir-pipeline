@@ -2,9 +2,9 @@
 """Retract clinical the source no longer produces — so the SHR mirrors the consolidated server.
 
 The forward loader (push_to_openhim.py) only ever inserts/updates: it pushes rows present in the
-`fhir.*` views. When a record is voided or moved to another patient at the source, it drops out of
-`fhir.*`, but the copy already written to the SHR is left behind (a stale orphan). Updates that keep
-the same id self-correct via PUT-by-id; this step handles the *removal* half.
+`fhir.*` views. A voided record stays in `fhir.*`, marked entered-in-error by its model, and reaches
+the SHR like any other change. This step handles what is left: SHR resources whose id the mapper no
+longer produces at all, which would otherwise stay behind as stale orphans.
 
 Each run, per managed clinical type:
   1. expected = the resource ids the mapper currently produces        (SELECT fhir_id FROM fhir.<view>)
@@ -53,12 +53,24 @@ def compute_orphans(expected_ids, actual_ids):
     """ids the SHR holds (actual) that the mapper no longer produces (expected) -> retract."""
     return sorted(set(actual_ids) - set(expected_ids))
 
+# types with no status element: the marker is verificationStatus, and clinicalStatus must then be
+# absent (con-5, ait-2)
+VERIFICATION_SYSTEM = {
+    "Condition": "http://terminology.hl7.org/CodeSystem/condition-ver-status",
+    "AllergyIntolerance": "http://terminology.hl7.org/CodeSystem/allergyintolerance-verification",
+}
+
 def to_entered_in_error(resource):
     """A copy of `resource` flagged entered-in-error; None if it already is (nothing to do)."""
-    if resource.get("status") == "entered-in-error":
+    if L.is_void(resource):
         return None
     out = dict(resource)
-    out["status"] = "entered-in-error"
+    system = VERIFICATION_SYSTEM.get(resource.get("resourceType"))
+    if system:
+        out.pop("clinicalStatus", None)
+        out["verificationStatus"] = {"coding": [{"system": system, "code": "entered-in-error"}]}
+    else:
+        out["status"] = "entered-in-error"
     return out
 
 def expected_ids_by_type(view_ids):

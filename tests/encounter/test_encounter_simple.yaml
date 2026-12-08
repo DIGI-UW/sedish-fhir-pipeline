@@ -42,3 +42,44 @@ test_encounter_simple:
       partial: true
       rows:
         - {mspp_code: '11106', encounter_id: 1, fhir_id: 2650d51a-31b4-451b-a5fb-eb6e1a8c7a07}
+
+# A voided record is still produced, so the void reaches the SHR or OpenCR (marked as
+# entered-in-error, or active=false for a Patient) instead of dropping out of fhir.* unseen.
+test_encounter_simple_voided:
+  model: fhir.encounter
+  inputs:
+    consolidated_db.encounter_openmrs:
+      format: csv
+      columns: {mspp_code: varchar(10), encounter_type: int, location_id: int, visit_id: int, voided: int}
+      rows: |
+        encounter_id,patient_id,mspp_code,encounter_datetime,encounter_type,location_id,visit_id,uuid,voided
+        1,11,11106,2026-01-02 09:00:00,5,7,9,2650d51a-31b4-451b-a5fb-eb6e1a8c7a07,1
+    consolidated_db.person_openmrs:
+      format: csv
+      columns: {mspp_code: varchar(10), voided: int}
+      rows: |
+        person_id,mspp_code,uuid,voided
+        11,11106,fe5cae86-52a1-4713-b39d-4c05a9da3abf,0
+    consolidated_db.encounter_type:
+      format: csv
+      columns: {encounter_type_id: int, mspp_code: varchar(10)}
+      rows: |
+        encounter_type_id,mspp_code,name,uuid
+        5,11106,Consultation,9c48a6a2-b7b6-11e8-96f8-529269fb1459
+    consolidated_db.locations:
+      format: csv
+      columns: {location_id: int, value_reference: varchar(255), active: int}
+      rows: |
+        location_id,value_reference,name,active
+        7,73106,Ste Helene,1
+    consolidated_db.visit_openmrs:
+      format: csv
+      columns: {mspp_code: varchar(10), voided: int}
+      rows: |
+        visit_id,patient_id,mspp_code,date_started,uuid,voided
+        9,11,11106,2026-01-02 08:55:00,7f1c0a2b-0000-4000-8000-000000000009,0
+  outputs:
+    query:
+      partial: true
+      rows:
+        - {mspp_code: '11106', encounter_id: 1, fhir_id: 2650d51a-31b4-451b-a5fb-eb6e1a8c7a07}

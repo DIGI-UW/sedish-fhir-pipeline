@@ -140,3 +140,9 @@ def test_change_expr_recognises_isanteplus_derived_columns():
     assert "`last_updated_date`" in S.change_expr(cur, "patient_isanteplus")
     cur = FakeCol({("diagnosis", "date_inserted")})
     assert "`date_inserted`" in S.change_expr(cur, "diagnosis")
+
+
+def test_change_expr_recognises_date_voided():
+    # Voiding sets date_voided; a table where that is the only column to move would never copy the void.
+    cur = FakeCol({("diagnosis", "date_inserted"), ("diagnosis", "date_voided")})
+    assert "`date_voided`" in S.change_expr(cur, "diagnosis")

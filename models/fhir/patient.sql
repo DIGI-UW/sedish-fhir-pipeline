@@ -36,6 +36,10 @@ WITH names AS (
          MAX(COALESCE(date_updated, date_created)) AS chg
   FROM consolidated_db.person_name_openmrs
   WHERE COALESCE(voided, 0) = 0
+    -- parts voided together with their patient (same date_voided) stay, so a voided patient still
+    -- reaches OpenCR with its names and identifiers rather than as an empty record
+     OR (mspp_code, person_id, date_voided) IN
+        (SELECT mspp_code, patient_id, date_voided FROM consolidated_db.patient_openmrs WHERE voided = 1)
   GROUP BY mspp_code, person_id
 ),
 addresses AS (
@@ -60,6 +64,10 @@ addresses AS (
          MAX(COALESCE(date_updated, date_created)) AS chg
   FROM consolidated_db.person_address_openmrs
   WHERE COALESCE(voided, 0) = 0
+    -- parts voided together with their patient (same date_voided) stay, so a voided patient still
+    -- reaches OpenCR with its names and identifiers rather than as an empty record
+     OR (mspp_code, person_id, date_voided) IN
+        (SELECT mspp_code, patient_id, date_voided FROM consolidated_db.patient_openmrs WHERE voided = 1)
   GROUP BY mspp_code, person_id
 ),
 idents AS (
@@ -103,7 +111,11 @@ idents AS (
     ON CONVERT(s.label USING utf8mb4) COLLATE utf8mb4_unicode_ci
      = CONVERT(pit.name USING utf8mb4) COLLATE utf8mb4_unicode_ci
   LEFT JOIN consolidated_db.locations l ON l.location_id = pi.location_id
-  WHERE COALESCE(pi.voided, 0) = 0
+  WHERE (COALESCE(pi.voided, 0) = 0
+         -- parts voided together with their patient (same date_voided) stay, so a voided patient still
+         -- reaches OpenCR with its names and identifiers rather than as an empty record
+         OR (pi.mspp_code, pi.patient_id, pi.date_voided) IN
+            (SELECT mspp_code, patient_id, date_voided FROM consolidated_db.patient_openmrs WHERE voided = 1))
   UNION ALL
   -- fpnid (biometric national id) comes ONLY from national_fingerprint_mapping — the authoritative
   -- M2SYS dedup output (CHARESS spec). The EMR's patient_identifier "biometrics" type (6) is a local
@@ -131,7 +143,6 @@ idents AS (
            'value', CONCAT(sk.mspp_code, '-', CAST(sk.patient_id AS CHAR))),
          '1970-01-01 00:00:00'
   FROM consolidated_db.patient_openmrs sk
-  WHERE COALESCE(sk.voided, 0) = 0
 ),
 identifiers AS (
   SELECT mspp_code, patient_id, JSON_ARRAYAGG(ident) AS arr, MAX(chg) AS chg
@@ -216,7 +227,8 @@ SELECT
                 'system', @VAR('mspp_site_system', 'http://sedish-haiti.org/fhir/mspp-site'),
                 'code', pt.mspp_code,
                 'display', COALESCE(site_loc.name, pt.mspp_code)))),
-      'active', CAST(IF(COALESCE(per.voided, 0) = 0, 'true', 'false') AS JSON),
+      -- a voided patient is still sent, as active=false, so OpenCR is told
+      'active', CAST(IF(COALESCE(per.voided, 0) = 0 AND COALESCE(pt.voided, 0) = 0, 'true', 'false') AS JSON),
       'gender', CASE
                   WHEN per.gender IN ('M', 'Male') THEN 'male'
                   WHEN per.gender IN ('F', 'Female') THEN 'female'
@@ -296,4 +308,3 @@ LEFT JOIN phones ph  ON ph.mspp_code  = pt.mspp_code AND ph.person_id   = pt.pat
 LEFT JOIN consolidated_db.locations site_loc ON site_loc.value_reference = pt.mspp_code
 LEFT JOIN mothers mo ON mo.mspp_code  = pt.mspp_code AND mo.patient_id  = pt.patient_id
 LEFT JOIN birthplaces bp ON bp.mspp_code = pt.mspp_code AND bp.patient_id = pt.patient_id
-WHERE COALESCE(pt.voided, 0) = 0

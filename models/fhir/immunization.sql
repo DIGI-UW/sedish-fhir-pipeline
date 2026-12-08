@@ -39,7 +39,10 @@ WITH vaccine AS (
          MAX(m.value_coded) AS vaccine_concept,
          MAX(COALESCE(m.date_updated, m.date_created, '1970-01-01 00:00:00')) AS chg
   FROM consolidated_db.obs_openmrs m
-  WHERE m.concept_id = 984 AND COALESCE(m.voided, 0) = 0 AND m.value_coded IS NOT NULL
+  JOIN consolidated_db.obs_openmrs g ON g.mspp_code = m.mspp_code AND g.obs_id = m.obs_group_id
+  -- a voided group's members are voided with it; keep them so the voided group is still produced
+  WHERE m.concept_id = 984 AND (COALESCE(m.voided, 0) = 0 OR COALESCE(g.voided, 0) = 1)
+    AND m.value_coded IS NOT NULL
   GROUP BY m.mspp_code, m.obs_group_id
 ),
 vax_date AS (
@@ -76,7 +79,8 @@ SELECT
       'id', @FHIR_ID(p.uuid),
       'meta', JSON_OBJECT('tag', JSON_ARRAY(JSON_OBJECT(
                 'system', @VAR('mspp_site_system', 'http://sedish-haiti.org/fhir/mspp-site'), 'code', p.mspp_code))),
-      'status', 'completed',
+      -- a voided group is still sent, as entered-in-error, so the SHR withdraws it
+      'status', CASE WHEN COALESCE(p.voided, 0) = 1 THEN 'entered-in-error' ELSE 'completed' END,
       'vaccineCode', JSON_OBJECT(
                 'coding', JSON_ARRAY(JSON_OBJECT(
                   'code', COALESCE(vc.uuid, RPAD(CAST(vaccine.vaccine_concept AS CHAR), 36, 'A')),
@@ -114,4 +118,3 @@ LEFT JOIN (
   GROUP BY concept_id
 ) vcn ON vcn.concept_id = vaccine.vaccine_concept
 WHERE p.concept_id IN (1421, 509165705)
-  AND COALESCE(p.voided, 0) = 0

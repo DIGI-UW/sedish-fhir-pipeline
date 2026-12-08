@@ -49,7 +49,8 @@ SELECT
                   JSON_OBJECT('system', 'http://fhir.openmrs.org/ext/encounter-tag',
                               'code', 'encounter', 'display', 'Encounter'),
                   JSON_OBJECT('system', @VAR('mspp_site_system', 'http://sedish-haiti.org/fhir/mspp-site'), 'code', e.mspp_code))),
-        'status', 'finished',
+        -- a voided encounter is still sent, as entered-in-error, so the SHR withdraws it
+        'status', CASE WHEN COALESCE(e.voided, 0) = 1 THEN 'entered-in-error' ELSE 'finished' END,
         'class', JSON_OBJECT('system', 'http://terminology.hl7.org/CodeSystem/v3-ActCode', 'code', 'AMB'),
         'subject', JSON_OBJECT('reference', CONCAT('Patient/', @FHIR_ID(per.uuid)), 'type', 'Patient'),
         'period', JSON_OBJECT('start', REPLACE(CAST(e.encounter_datetime AS CHAR),' ','T'))
@@ -88,4 +89,3 @@ LEFT JOIN consolidated_db.locations el
 -- the visit this encounter belongs to (for partOf); same site, matched on visit_id.
 LEFT JOIN consolidated_db.visit_openmrs v
   ON v.visit_id = e.visit_id AND v.mspp_code = e.mspp_code
-WHERE COALESCE(e.voided, 0) = 0

@@ -43,7 +43,9 @@ SELECT
                 JSON_OBJECT('system', 'http://fhir.openmrs.org/ext/encounter-tag',
                             'code', 'visit', 'display', 'Visit'),
                 JSON_OBJECT('system', @VAR('mspp_site_system', 'http://sedish-haiti.org/fhir/mspp-site'), 'code', v.mspp_code))),
-      'status', CASE WHEN v.date_stopped IS NOT NULL THEN 'finished' ELSE 'in-progress' END,
+      -- a voided visit is still sent, as entered-in-error, so the SHR withdraws it
+      'status', CASE WHEN COALESCE(v.voided, 0) = 1 THEN 'entered-in-error'
+                     WHEN v.date_stopped IS NOT NULL THEN 'finished' ELSE 'in-progress' END,
       'class', JSON_OBJECT('system', 'http://terminology.hl7.org/CodeSystem/v3-ActCode', 'code', 'AMB'),
       'subject', JSON_OBJECT('reference', CONCAT('Patient/', @FHIR_ID(per.uuid)), 'type', 'Patient'),
       'period', JSON_MERGE_PATCH(
@@ -68,4 +70,3 @@ JOIN consolidated_db.person_openmrs per
 -- locations is a GLOBAL reference table (no mspp_code) -> join on location_id only.
 LEFT JOIN consolidated_db.locations el
   ON el.location_id = v.location_id
-WHERE COALESCE(v.voided, 0) = 0

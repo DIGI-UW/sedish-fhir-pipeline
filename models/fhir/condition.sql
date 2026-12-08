@@ -39,6 +39,7 @@ SELECT
             d.group_id, d.code, d.diagnosed))) AS fhir_id,
   @FHIR_ID(per.uuid) AS patient_fhir_id,
   COALESCE(d.date_updated, d.date_inserted, '1970-01-01 00:00:00') AS changed_at,
+  JSON_MERGE_PATCH(
   JSON_OBJECT(
     'resourceType', 'Condition',
     'id', CONCAT('cond-', MD5(CONCAT_WS('|', d.mspp_code, d.encounter_id, d.location_id,
@@ -71,6 +72,15 @@ SELECT
               'text', COALESCE(NULLIF(d.name, ''), cn.name)),
     'subject', JSON_OBJECT('reference', CONCAT('Patient/', @FHIR_ID(per.uuid)), 'type', 'Patient'),
     'recordedDate', REPLACE(CAST(d.diagnosed AS CHAR), ' ', 'T')
+  ),
+  -- a voided record is still sent: Condition and AllergyIntolerance have no status, so the marker is
+  -- verificationStatus, and clinicalStatus must then be absent (con-5, ait-2; a null patch removes it)
+  CASE WHEN COALESCE(d.voided, 0) = 1
+       THEN JSON_OBJECT('clinicalStatus', NULL, 'verificationStatus', JSON_OBJECT(
+              'coding', JSON_ARRAY(JSON_OBJECT('system', 'http://terminology.hl7.org/CodeSystem/condition-ver-status',
+                                               'code', 'entered-in-error', 'display', 'Entered in Error')),
+              'text', 'Entered in Error'))
+       ELSE JSON_OBJECT() END
   ) AS resource
 FROM consolidated_db.diagnosis d
 JOIN consolidated_db.person_openmrs per
@@ -86,5 +96,4 @@ LEFT JOIN (
   WHERE locale_preferred = 1 AND COALESCE(voided, 0) = 0
   GROUP BY concept_id
 ) cn ON cn.concept_id = d.code
-WHERE COALESCE(d.voided, 0) = 0
-  AND LOWER(COALESCE(d.nature, 'diagnosis')) = 'diagnosis'
+WHERE LOWER(COALESCE(d.nature, 'diagnosis')) = 'diagnosis'

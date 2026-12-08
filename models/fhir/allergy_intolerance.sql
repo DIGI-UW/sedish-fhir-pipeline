@@ -47,6 +47,7 @@ SELECT
     COALESCE(r.chg, '1970-01-01 00:00:00')
   ) AS changed_at,
   JSON_MERGE_PATCH(
+  JSON_MERGE_PATCH(
     JSON_OBJECT(
       'resourceType', 'AllergyIntolerance',
       'id', @FHIR_ID(a.uuid),
@@ -83,6 +84,15 @@ SELECT
       CASE WHEN a.comment IS NOT NULL
            THEN JSON_OBJECT('note', JSON_ARRAY(JSON_OBJECT('text', a.comment))) ELSE JSON_OBJECT() END
     )
+  ),
+  -- a voided record is still sent: AllergyIntolerance has no status, so the marker is
+  -- verificationStatus, and clinicalStatus must then be absent (ait-2; a null patch removes it)
+  CASE WHEN COALESCE(a.voided, 0) = 1
+       THEN JSON_OBJECT('clinicalStatus', NULL, 'verificationStatus', JSON_OBJECT(
+              'coding', JSON_ARRAY(JSON_OBJECT('system', 'http://terminology.hl7.org/CodeSystem/allergyintolerance-verification',
+                                               'code', 'entered-in-error', 'display', 'Entered in Error')),
+              'text', 'Entered in Error'))
+       ELSE JSON_OBJECT() END
   ) AS resource
 FROM consolidated_db.allergy_openmrs a
 JOIN consolidated_db.person_openmrs per
@@ -98,4 +108,3 @@ LEFT JOIN (
 ) cn ON cn.concept_id = a.coded_allergen
 LEFT JOIN reactions r
   ON r.mspp_code = a.mspp_code AND r.allergy_id = a.allergy_id
-WHERE COALESCE(a.voided, 0) = 0

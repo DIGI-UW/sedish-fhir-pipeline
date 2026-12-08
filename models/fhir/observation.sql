@@ -69,7 +69,8 @@ SELECT
         'id', @FHIR_ID(o.uuid),
         'meta', JSON_OBJECT('tag', JSON_ARRAY(JSON_OBJECT(
                   'system', @VAR('mspp_site_system', 'http://sedish-haiti.org/fhir/mspp-site'), 'code', o.mspp_code))),
-        'status', 'final',
+        -- a voided obs is still sent, as entered-in-error, so the SHR withdraws it
+        'status', CASE WHEN COALESCE(o.voided, 0) = 1 THEN 'entered-in-error' ELSE 'final' END,
         -- category (US Core / IPS expect it; FHIR "Preferred" binding). Derived from the OpenMRS
         -- concept class_id (standard concept-class seed): Test/LabSet -> laboratory, Procedure ->
         -- procedure, Finding/Symptom -> exam, else survey. Verified on live data (class 1 = CD4/
@@ -152,8 +153,7 @@ LEFT JOIN (
   WHERE locale_preferred = 1 AND COALESCE(voided, 0) = 0
   GROUP BY concept_id
 ) vcn ON vcn.concept_id = o.value_coded
-WHERE COALESCE(o.voided, 0) = 0
-  AND xc.uuid IS NULL
+WHERE xc.uuid IS NULL
   -- Drop observations whose question concept has no resolvable name. With no name, code.display and
   -- code.text are both null, so the IPS renders the raw code -- a padded CIEL uuid like
   -- "509167110AAAA..." -- as the observation name. This happens when the concept is absent from the
