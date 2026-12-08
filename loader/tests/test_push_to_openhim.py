@@ -3,12 +3,13 @@
 These assert *exact* structures, call sequences, URLs, headers, request bodies, per-entry
 pushed-state, commit behaviour, ordering and the skip path — so any behavioural drift breaks a
 test. The loader detects change PER ENTRY: it remembers the changed_at it last pushed for each
-fhir_id (the `pushed` table) and re-pushes a row whenever its changed_at moves past that — new,
+fhir_id (the `pushed` table) and re-pushes a row whenever its changed_at or content differs: new,
 updated, or out-of-order.
 """
 import base64
 import collections
 import datetime as dt
+import hashlib
 import io
 import json
 import pathlib
@@ -145,13 +146,19 @@ class FakeCursor:
         fhir:    {view: [rows]}  patient rows = (fhir_id, resource_json, changed_at);
                                  clinical rows = (fhir_id, patient_fhir_id, resource_json, changed_at)
         patients:{fhir_id: resource_json}            (fetch_patients reference-target lookup)
-        pushed:  {(resource_type, fhir_id): changed_at}   (pre-existing pushed state; optional)
+        pushed:  {(resource_type, fhir_id): changed_at or (changed_at, resource_md5)}   (optional;
+                 a bare changed_at means pushed with the row's current content)
         globals: {view: [(fhir_id, resource_json)]}
-    The `pending` SELECT (LEFT JOIN pushed) returns rows not yet pushed or whose changed_at moved;
+    The `pending` SELECT (LEFT JOIN pushed) returns rows not yet pushed or whose changed_at or content moved;
     INSERT ... pushed updates the in-memory pushed map so the offset-0 re-read loop terminates."""
     def __init__(self, data):
         self.data, self._result, self.executed = data, [], []
-        self.pushed = dict(data.get("pushed", {}))
+        self.pushed = {}
+        for (rtype, fid), v in data.get("pushed", {}).items():
+            if not isinstance(v, tuple):   # a bare changed_at: pushed with the row's current content
+                row = next((r for r in data.get("fhir", {}).get(rtype, []) if r[0] == fid), None)
+                v = (v, hashlib.md5(row[-2].encode()).hexdigest() if row else None)
+            self.pushed[(rtype, fid)] = v
     def __enter__(self): return self
     def __exit__(self, *a): return False
     def execute(self, sql, params=None):
@@ -162,15 +169,18 @@ class FakeCursor:
             view = s.split("from fhir.", 1)[1].split()[0]
             rtype = params[0]
             rows = self.data.get("fhir", {}).get(view, [])
-            res = [r for r in rows
-                   if (rtype, r[0]) not in self.pushed or r[-1] > self.pushed[(rtype, r[0])]]
+            def _md5(r): return hashlib.md5(r[-2].encode()).hexdigest()
+            res = [r + (_md5(r),) for r in rows
+                   if (rtype, r[0]) not in self.pushed
+                   or r[-1] != self.pushed[(rtype, r[0])][0]
+                   or _md5(r) != self.pushed[(rtype, r[0])][1]]
             if "limit" in s:                                                # pending_page
                 limit, offset = int(params[1]), int(params[2])
                 res = sorted(res, key=lambda r: r[0])[offset:offset + limit]
             self._result = res
         elif "insert into" in s and "pushed" in s:                         # mark_pushed upsert
-            for i in range(0, len(params), 3):
-                self.pushed[(params[i], params[i + 1])] = params[i + 2]
+            for i in range(0, len(params), 4):
+                self.pushed[(params[i], params[i + 1])] = (params[i + 2], params[i + 3])
             self._result = []
         elif "from fhir.patient where fhir_id in" in s:                    # fetch_patients
             self._result = [(fid, self.data["patients"][fid]) for fid in params
@@ -218,7 +228,7 @@ def _marked(cur):
     for sql, params in cur.executed:
         s = sql.lower()
         if "insert into" in s and "pushed" in s and params:
-            for i in range(0, len(params), 3):
+            for i in range(0, len(params), 4):
                 out[params[i]][params[i + 1]] = params[i + 2]
     return dict(out)
 
@@ -473,3 +483,44 @@ def test_pending_sql_repushes_when_changed_at_moves_backwards():
     sql = L._pending_sql("observation", "fhir_id, resource")
     assert "f.changed_at <> p.changed_at" in sql
     assert "f.changed_at > p.changed_at" not in sql
+
+
+def test_pending_sql_repushes_when_the_resource_changes_without_a_timestamp():
+    """A phone number has no timestamp in the source, and a birthplace or mother's name is not in
+    changed_at, so the stored resource can change while changed_at stays put. Compare content too."""
+    sql = L._pending_sql("patient", "fhir_id, resource")
+    assert "MD5(CAST(f.resource AS CHAR))" in sql
+    assert "p.resource_md5" in sql
+
+
+def test_identity_repushes_a_patient_whose_resource_changed_but_not_its_changed_at(monkeypatch):
+    before = json.dumps({"resourceType": "Patient", "id": "pA"})
+    after = json.dumps({"resourceType": "Patient", "id": "pA", "telecom": [{"value": "509"}]})
+    data = {"patients": {}, "fhir": {"patient": [("pA", after, DT1)]},
+            "pushed": {("patient", "pA"): (DT1, hashlib.md5(before.encode()).hexdigest())}}
+    sent, conn, cur = _run_main(monkeypatch, data, clinical_views=[], global_views=[])
+    assert len(sent) == 1 and "telecom" in sent[0][3]["entry"][0]["resource"]
+    assert cur.pushed[("patient", "pA")] == (DT1, hashlib.md5(after.encode()).hexdigest())
+
+
+def test_identity_does_not_repush_an_unchanged_patient(monkeypatch):
+    res = _pat("pA")
+    data = {"patients": {}, "fhir": {"patient": [("pA", res, DT1)]},
+            "pushed": {("patient", "pA"): (DT1, hashlib.md5(res.encode()).hexdigest())}}
+    sent, _conn, _cur = _run_main(monkeypatch, data, clinical_views=[], global_views=[])
+    assert sent == []
+
+
+def test_main_reports_failures_so_the_loop_retries(monkeypatch):
+    """run_continuous.sh skips the push when the sync saw no change, unless the push exited non-zero.
+    main() must therefore return its failure count for the exit status."""
+    data = {"patients": {}, "fhir": {"patient": [_pat_row("pA", DT1)]}}
+    cur = FakeCursor(data)
+    monkeypatch.setattr(L, "DRY_RUN", False)
+    monkeypatch.setattr(L, "CLINICAL_VIEWS", [])
+    monkeypatch.setattr(L, "GLOBAL_VIEWS", [])
+    monkeypatch.setattr(L.pymysql, "connect", lambda **kw: FakeConn(cur))
+    monkeypatch.setattr(L, "send", lambda *a, **k: "ERR 500: []")
+    assert L.main() == 1
+    monkeypatch.setattr(L, "send", lambda *a, **k: "200")
+    assert L.main() == 0

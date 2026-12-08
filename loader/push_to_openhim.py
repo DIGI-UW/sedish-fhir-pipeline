@@ -9,8 +9,9 @@ Patient -> OpenCR (identity), clinical -> SHR, de-duping by resourceType/id.
 Change detection (why per-entry):
   Each fhir.* row carries `changed_at` = GREATEST(date_updated, date_created, ...) from the source
   audit columns, so an EDIT advances it just like an insert. We remember, per `fhir_id`, the
-  `changed_at` we last successfully pushed (the `loader_state.pushed` table) and re-push a row
-  whenever its current `changed_at` differs. This is order-independent: it catches a NEW patient,
+  `changed_at` and the MD5 of the resource we last successfully pushed (the `loader_state.pushed`
+  table) and re-push a row whenever either differs; the hash catches inputs changed_at does not
+  cover, such as the phone number. This is order-independent: it catches a NEW patient,
   an UPDATED patient, and even an edit whose timestamp is older than rows already pushed (a late /
   out-of-order sync) — cases a single global high-water mark silently dropped. A row is marked
   pushed only after its bundle succeeds, so a failed push is retried next cycle and nothing is
@@ -46,6 +47,7 @@ import base64
 import collections
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -128,12 +130,18 @@ def ensure_state(cur):
         cur.execute(f"CREATE DATABASE IF NOT EXISTS {STATE_DB}")
     except Exception:  # noqa: BLE001 — STATE_DB may be a pre-created schema we lack CREATE on
         pass
-    # per-entry push state: the changed_at we last successfully pushed for each resource id.
+    # per-entry push state: the changed_at and resource content we last successfully pushed.
     cur.execute(f"""CREATE TABLE IF NOT EXISTS {STATE_DB}.pushed (
                       resource_type VARCHAR(32) NOT NULL,
                       fhir_id       VARCHAR(64) NOT NULL,
                       changed_at    DATETIME    NOT NULL,
+                      resource_md5  CHAR(32)    NULL,
                       PRIMARY KEY (resource_type, fhir_id))""")
+    # a state table from before resource_md5: its rows have no hash, so each is pushed once more
+    cur.execute("""SELECT 1 FROM information_schema.columns
+                   WHERE table_schema=%s AND table_name='pushed' AND column_name='resource_md5'""", (STATE_DB,))
+    if not cur.fetchone():
+        cur.execute(f"ALTER TABLE {STATE_DB}.pushed ADD COLUMN resource_md5 CHAR(32) NULL")
     # single-timestamp markers (used by reconcile.py for its own cadence gate, key '__reconcile__').
     cur.execute(f"""CREATE TABLE IF NOT EXISTS {STATE_DB}.loader_state (
                       resource_type VARCHAR(32) PRIMARY KEY,
@@ -146,16 +154,22 @@ def advance(cur, rtype, ts):
 
 # --- per-entry change detection -------------------------------------------
 def _pending_sql(view, cols):
-    """SELECT for fhir.<view> rows that are new or whose changed_at DIFFERS from what we last pushed.
+    """SELECT for fhir.<view> rows that are new, or whose changed_at or resource DIFFERS from what we
+    last pushed. Rows end with (changed_at, resource_md5).
 
     Differs, not "is greater than": changed_at aggregates children (GREATEST over names, addresses,
     identifiers, obs group members), so voiding a child LOWERS it. With a `>` test such a row would
     never be re-pushed and the parent would keep a stale hasMember for good.
+
+    The resource is compared too because changed_at does not see every input: a phone number has no
+    timestamp in the source, the birthplace and mother's name are not in changed_at, and several
+    models ignore date_changed. Without it those changes reach fhir.* and are never sent.
     """
     select_cols = ", ".join(f"f.{c.strip()}" for c in cols.split(","))
-    return (f"SELECT {select_cols}, f.changed_at FROM fhir.{view} f "
+    return (f"SELECT {select_cols}, f.changed_at, MD5(CAST(f.resource AS CHAR)) FROM fhir.{view} f "
             f"LEFT JOIN {STATE_DB}.pushed p ON p.resource_type=%s AND p.fhir_id=f.fhir_id "
-            f"WHERE p.changed_at IS NULL OR f.changed_at <> p.changed_at")
+            f"WHERE p.changed_at IS NULL OR f.changed_at <> p.changed_at "
+            f"OR NOT (MD5(CAST(f.resource AS CHAR)) <=> p.resource_md5)")
 
 def pending(cur, view, cols):
     cur.execute(_pending_sql(view, cols), (view,))
@@ -167,16 +181,17 @@ def pending_page(cur, view, cols, limit, offset=0):
     return cur.fetchall()
 
 def mark_pushed(cur, rtype, items):
-    """Record (fhir_id, changed_at) as pushed for `rtype` (batched upsert). `items`: iterable of pairs."""
+    """Record (fhir_id, changed_at, resource_md5) as pushed for `rtype` (batched upsert)."""
     items = list(items)
     if not items:
         return
     for i in range(0, len(items), BATCH_SIZE):
         chunk = items[i:i + BATCH_SIZE]
-        values = ",".join(["(%s,%s,%s)"] * len(chunk))
-        params = [x for fid, chg in chunk for x in (rtype, fid, chg)]
-        cur.execute(f"INSERT INTO {STATE_DB}.pushed (resource_type, fhir_id, changed_at) VALUES {values} "
-                    f"ON DUPLICATE KEY UPDATE changed_at=VALUES(changed_at)", params)
+        values = ",".join(["(%s,%s,%s,%s)"] * len(chunk))
+        params = [x for fid, chg, md5 in chunk for x in (rtype, fid, chg, md5)]
+        cur.execute(f"INSERT INTO {STATE_DB}.pushed (resource_type, fhir_id, changed_at, resource_md5) "
+                    f"VALUES {values} ON DUPLICATE KEY UPDATE changed_at=VALUES(changed_at), "
+                    f"resource_md5=VALUES(resource_md5)", params)
 
 def fetch_patients(cur, keys):
     """{fhir_id: patient_resource} for the given patient fhir_ids (chunked IN-lookups)."""
@@ -239,7 +254,7 @@ def push_identity(cur, conn):
         if not page:
             break
         pages += 1
-        patients = [json.loads(res) for _fid, res, _chg in sorted(page, key=lambda r: r[0])]
+        patients = [json.loads(res) for _fid, res, _chg, _md5 in sorted(page, key=lambda r: r[0])]
         t0 = time.monotonic()
         st = post_bundle(patients)
         ms = int((time.monotonic() - t0) * 1000)
@@ -253,7 +268,7 @@ def push_identity(cur, conn):
         if DRY_RUN:
             offset += BATCH_SIZE                     # nothing gets marked; step through to preview all
         else:
-            mark_pushed(cur, "patient", [(r[0], r[-1]) for r in page])
+            mark_pushed(cur, "patient", [(r[0], r[-2], r[-1]) for r in page])
             conn.commit()                            # marked rows drop out -> keep reading offset 0
         if len(page) < BATCH_SIZE:
             break
@@ -261,10 +276,11 @@ def push_identity(cur, conn):
     return fail
 
 def _commit_marks(cur, marks):
-    """Mark a patient's clinical entries pushed, grouped by view. `marks`: [(view, fhir_id, changed_at)]."""
+    """Mark a patient's clinical entries pushed, grouped by view.
+    `marks`: [(view, fhir_id, changed_at, resource_md5)]."""
     by_view = collections.defaultdict(list)
-    for v, fid, chg in marks:
-        by_view[v].append((fid, chg))
+    for v, fid, chg, md5 in marks:
+        by_view[v].append((fid, chg, md5))
     for v, items in by_view.items():
         mark_pushed(cur, v, items)
 
@@ -275,11 +291,11 @@ def push_clinical(cur, conn):
     so an edit to any clinical resource re-pushes that patient regardless of global ordering."""
     pending_rows = {v: pending(cur, v, "fhir_id, patient_fhir_id, resource") for v in CLINICAL_VIEWS}
     clin_by_pat = collections.defaultdict(list)      # pid -> [resource dict]
-    marks_by_pat = collections.defaultdict(list)     # pid -> [(view, fhir_id, changed_at)]
+    marks_by_pat = collections.defaultdict(list)     # pid -> [(view, fhir_id, changed_at, md5)]
     for v, rows in pending_rows.items():
-        for fid, pid, res, chg in rows:
+        for fid, pid, res, chg, md5 in rows:
             clin_by_pat[pid].append(json.loads(res))
-            marks_by_pat[pid].append((v, fid, chg))
+            marks_by_pat[pid].append((v, fid, chg, md5))
     touched = sorted(clin_by_pat)
 
     patient_by_id = fetch_patients(cur, touched)     # bundle reference target
@@ -359,6 +375,7 @@ def push_globals(cur):
     return 0 if good else 1
 
 def main():
+    """One cycle. Returns the number of failed pushes."""
     conn = pymysql.connect(**FHIR_DB, autocommit=False)
     started = time.monotonic()
     with conn.cursor() as cur:
@@ -376,6 +393,8 @@ def main():
         secs = round(time.monotonic() - started, 1)
         verdict = "clean" if fails == 0 else f"{fails} failure(s) — will retry"
         log(f"cycle done in {secs}s — {verdict}{'  [DRY_RUN]' if DRY_RUN else ''}")
+    return fails
 
 if __name__ == "__main__":
-    main()
+    # non-zero on failure: run_continuous.sh only reruns the push next cycle when this exits non-zero
+    sys.exit(1 if main() else 0)

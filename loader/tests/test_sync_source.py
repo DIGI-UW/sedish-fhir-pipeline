@@ -131,3 +131,12 @@ def test_ensure_table_creates_when_missing():
     S.ensure_table(src, loc, "t")
     assert not any("drop table" in s.lower() for s in loc.executed)  # nothing to drop
     assert any("show create table" in s.lower() for s in src.executed)
+
+
+def test_change_expr_recognises_isanteplus_derived_columns():
+    # patient_isanteplus (mother's name) and patient_prescription record edits in last_updated_date,
+    # diagnosis in date_inserted/date_updated. Ignoring them leaves edits uncopied for good.
+    cur = FakeCol({("patient_isanteplus", "date_created"), ("patient_isanteplus", "last_updated_date")})
+    assert "`last_updated_date`" in S.change_expr(cur, "patient_isanteplus")
+    cur = FakeCol({("diagnosis", "date_inserted")})
+    assert "`date_inserted`" in S.change_expr(cur, "diagnosis")
