@@ -42,7 +42,8 @@ SELECT
       'id', CONCAT('medreq-', MD5(CONCAT_WS('|', pp.mspp_code, pp.encounter_id, pp.location_id, pp.drug_id))),
       'meta', JSON_OBJECT('tag', JSON_ARRAY(JSON_OBJECT(
                 'system', @VAR('mspp_site_system', 'http://sedish-haiti.org/fhir/mspp-site'), 'code', pp.mspp_code))),
-      'status', 'active',
+      -- a voided prescription is still sent, as entered-in-error, so the SHR withdraws it
+      'status', CASE WHEN COALESCE(pp.voided, 0) = 1 THEN 'entered-in-error' ELSE 'active' END,
       'intent', 'order',
       'priority', 'routine',
       'subject', JSON_OBJECT('reference', CONCAT('Patient/', @FHIR_ID(per.uuid)), 'type', 'Patient'),
@@ -64,4 +65,3 @@ JOIN consolidated_db.person_openmrs per
   ON per.mspp_code = pp.mspp_code AND per.person_id = pp.patient_id
 LEFT JOIN consolidated_db.encounter_openmrs enc
   ON enc.mspp_code = pp.mspp_code AND enc.encounter_id = pp.encounter_id
-WHERE COALESCE(pp.voided, 0) = 0

@@ -41,7 +41,10 @@ WITH drug AS (
          MAX(m.value_coded) AS drug_concept,
          MAX(COALESCE(m.date_updated, m.date_created, '1970-01-01 00:00:00')) AS chg
   FROM consolidated_db.obs_openmrs m
-  WHERE m.concept_id = 1282 AND COALESCE(m.voided, 0) = 0 AND m.value_coded IS NOT NULL
+  JOIN consolidated_db.obs_openmrs g ON g.mspp_code = m.mspp_code AND g.obs_id = m.obs_group_id
+  -- a voided group's members are voided with it; keep them so the voided group is still produced
+  WHERE m.concept_id = 1282 AND (COALESCE(m.voided, 0) = 0 OR COALESCE(g.voided, 0) = 1)
+    AND m.value_coded IS NOT NULL
   GROUP BY m.mspp_code, m.obs_group_id
 ),
 -- dosage text assembled from strength + duration; CONVERT to utf8mb4 so the concat/NULLIF don't hit
@@ -81,7 +84,9 @@ SELECT
       'id', @FHIR_ID(p.uuid),
       'meta', JSON_OBJECT('tag', JSON_ARRAY(JSON_OBJECT(
                 'system', @VAR('mspp_site_system', 'http://sedish-haiti.org/fhir/mspp-site'), 'code', p.mspp_code))),
-      'status', CASE WHEN p.concept_id IN (1281, 160741) THEN 'completed' ELSE 'active' END,
+      -- a voided group is still sent, as entered-in-error, so the SHR withdraws it
+      'status', CASE WHEN COALESCE(p.voided, 0) = 1 THEN 'entered-in-error'
+                     WHEN p.concept_id IN (1281, 160741) THEN 'completed' ELSE 'active' END,
       'medicationCodeableConcept', JSON_OBJECT(
                 'coding', JSON_ARRAY(JSON_OBJECT(
                   'code', COALESCE(dc.uuid, RPAD(CAST(drug.drug_concept AS CHAR), 36, 'A')),
@@ -120,4 +125,3 @@ LEFT JOIN (
   GROUP BY concept_id
 ) icn ON icn.concept_id = ind.vc
 WHERE p.concept_id IN (1442, 163711, 1281, 160741)
-  AND COALESCE(p.voided, 0) = 0

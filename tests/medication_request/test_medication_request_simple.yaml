@@ -29,3 +29,32 @@ test_medication_request_simple:
       partial: true
       rows:
         - {mspp_code: '11106', patient_id: 11, patient_fhir_id: fe5cae86-52a1-4713-b39d-4c05a9da3abf}
+
+# A voided record is still produced, so the void reaches the SHR or OpenCR (marked as
+# entered-in-error, or active=false for a Patient) instead of dropping out of fhir.* unseen.
+test_medication_request_simple_voided:
+  model: fhir.medication_request
+  inputs:
+    consolidated_db.patient_prescription:
+      format: csv
+      columns: {mspp_code: varchar(10), patient_id: int, encounter_id: int, location_id: int, drug_id: int, number_day: double, voided: int}
+      rows: |
+        patient_id,encounter_id,location_id,drug_id,visit_date,posology,number_day,voided,mspp_code
+        11,1,7,1234,2026-01-02 09:00:00,1 tab BID,30,1,11106
+    consolidated_db.person_openmrs:
+      format: csv
+      columns: {mspp_code: varchar(10), voided: int}
+      rows: |
+        person_id,mspp_code,uuid,voided
+        11,11106,fe5cae86-52a1-4713-b39d-4c05a9da3abf,0
+    consolidated_db.encounter_openmrs:
+      format: csv
+      columns: {mspp_code: varchar(10), voided: int}
+      rows: |
+        encounter_id,patient_id,mspp_code,uuid,voided
+        1,11,11106,2650d51a-31b4-451b-a5fb-eb6e1a8c7a07,0
+  outputs:
+    query:
+      partial: true
+      rows:
+        - {mspp_code: '11106', patient_id: 11, patient_fhir_id: fe5cae86-52a1-4713-b39d-4c05a9da3abf}

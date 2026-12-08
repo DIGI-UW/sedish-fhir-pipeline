@@ -59,9 +59,9 @@ PROGRESS_EVERY = int(env("SYNC_PROGRESS_EVERY", "50000"))
 # *_openmrs / dimension tables, created_at/updated_at on national_fingerprint_mapping (the biometric
 # fpnid/statut feed), and last_updated_date/date_inserted on the iSantePlus derived tables
 # (patient_isanteplus, patient_prescription, diagnosis). All must be recognised, or an edit recorded
-# only in an unrecognised column is never copied.
+# only in an unrecognised column is never copied. date_voided is there because a void may move only it.
 CHANGE_COLS = ("date_updated", "date_changed", "date_created", "updated_at", "created_at",
-               "last_updated_date", "date_inserted")
+               "last_updated_date", "date_inserted", "date_voided")
 EPOCH = "1970-01-01 00:00:00"
 
 # Tables the SQLMesh models read — taken from external_models.yaml so it stays in lockstep.

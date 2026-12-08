@@ -88,3 +88,17 @@ def test_expected_ids_by_type_preserves_first_seen_order_and_handles_empty():
     assert R.expected_ids_by_type([]) == []
     assert R.expected_ids_by_type([("Observation", []), ("Encounter", ["e1"])]) == [
         ("Observation", []), ("Encounter", ["e1"])]
+
+
+def test_to_entered_in_error_uses_verification_status_for_condition_and_allergy():
+    """Condition and AllergyIntolerance have no status element: the marker is verificationStatus, and
+    clinicalStatus must be absent once it is entered-in-error (con-5, ait-2)."""
+    for rtype, system in (("Condition", "http://terminology.hl7.org/CodeSystem/condition-ver-status"),
+                          ("AllergyIntolerance",
+                           "http://terminology.hl7.org/CodeSystem/allergyintolerance-verification")):
+        res = {"resourceType": rtype, "id": "x", "clinicalStatus": {"text": "Active"},
+               "verificationStatus": {"coding": [{"system": system, "code": "confirmed"}]}}
+        out = R.to_entered_in_error(res)
+        assert "status" not in out and "clinicalStatus" not in out
+        assert out["verificationStatus"]["coding"] == [{"system": system, "code": "entered-in-error"}]
+        assert R.to_entered_in_error(out) is None

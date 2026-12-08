@@ -155,7 +155,7 @@ def advance(cur, rtype, ts):
 # --- per-entry change detection -------------------------------------------
 def _pending_sql(view, cols):
     """SELECT for fhir.<view> rows that are new, or whose changed_at or resource DIFFERS from what we
-    last pushed. Rows end with (changed_at, resource_md5).
+    last pushed. Rows end with (changed_at, resource_md5, was_pushed).
 
     Differs, not "is greater than": changed_at aggregates children (GREATEST over names, addresses,
     identifiers, obs group members), so voiding a child LOWERS it. With a `>` test such a row would
@@ -166,7 +166,8 @@ def _pending_sql(view, cols):
     models ignore date_changed. Without it those changes reach fhir.* and are never sent.
     """
     select_cols = ", ".join(f"f.{c.strip()}" for c in cols.split(","))
-    return (f"SELECT {select_cols}, f.changed_at, MD5(CAST(f.resource AS CHAR)) FROM fhir.{view} f "
+    return (f"SELECT {select_cols}, f.changed_at, MD5(CAST(f.resource AS CHAR)), p.fhir_id IS NOT NULL "
+            f"FROM fhir.{view} f "
             f"LEFT JOIN {STATE_DB}.pushed p ON p.resource_type=%s AND p.fhir_id=f.fhir_id "
             f"WHERE p.changed_at IS NULL OR f.changed_at <> p.changed_at "
             f"OR NOT (MD5(CAST(f.resource AS CHAR)) <=> p.resource_md5)")
@@ -220,6 +221,17 @@ def fetch_clinical(cur, keys):
     return out
 
 # --- pure helpers (no I/O; unit-tested in loader/tests) -------------------
+def is_void(resource):
+    """True when the models marked `resource` as voided at the source: entered-in-error on status, or
+    on verificationStatus for Condition and AllergyIntolerance, which have no status; active=false
+    for a Patient."""
+    if resource.get("status") == "entered-in-error":
+        return True
+    if any(c.get("code") == "entered-in-error"
+           for c in (resource.get("verificationStatus") or {}).get("coding", [])):
+        return True
+    return resource.get("resourceType") == "Patient" and resource.get("active") is False
+
 def tag_source(resource):
     """Stamp the uniform provenance tag (in place) so the reconcile step can find — and only ever
     retract — what THIS pipeline wrote, never another feed's data in the shared SHR. Idempotent."""
@@ -254,7 +266,11 @@ def push_identity(cur, conn):
         if not page:
             break
         pages += 1
-        patients = [json.loads(res) for _fid, res, _chg, _md5 in sorted(page, key=lambda r: r[0])]
+        patients = []
+        for _fid, res, _chg, _md5, was in sorted(page, key=lambda r: r[0]):
+            patient = json.loads(res)
+            if was or not is_void(patient):   # a void OpenCR never received: mark it, don't send it
+                patients.append(patient)
         t0 = time.monotonic()
         st = post_bundle(patients)
         ms = int((time.monotonic() - t0) * 1000)
@@ -268,7 +284,7 @@ def push_identity(cur, conn):
         if DRY_RUN:
             offset += BATCH_SIZE                     # nothing gets marked; step through to preview all
         else:
-            mark_pushed(cur, "patient", [(r[0], r[-2], r[-1]) for r in page])
+            mark_pushed(cur, "patient", [(r[0], r[-3], r[-2]) for r in page])
             conn.commit()                            # marked rows drop out -> keep reading offset 0
         if len(page) < BATCH_SIZE:
             break
@@ -293,10 +309,14 @@ def push_clinical(cur, conn):
     clin_by_pat = collections.defaultdict(list)      # pid -> [resource dict]
     marks_by_pat = collections.defaultdict(list)     # pid -> [(view, fhir_id, changed_at, md5)]
     for v, rows in pending_rows.items():
-        for fid, pid, res, chg, md5 in rows:
-            clin_by_pat[pid].append(json.loads(res))
+        for fid, pid, res, chg, md5, was in rows:
+            resource = json.loads(res)
             marks_by_pat[pid].append((v, fid, chg, md5))
-    touched = sorted(clin_by_pat)
+            # every OpenMRS obs edit leaves a voided obs behind; a void of something the SHR never
+            # received has nothing to withdraw, so it is marked and not sent
+            if was or not is_void(resource):
+                clin_by_pat[pid].append(resource)
+    touched = sorted(marks_by_pat)
 
     patient_by_id = fetch_patients(cur, touched)     # bundle reference target
 
@@ -304,6 +324,11 @@ def push_clinical(cur, conn):
     committed = False
     t0 = time.monotonic()
     for pid in touched:
+        if not clin_by_pat[pid]:
+            if not DRY_RUN:
+                _commit_marks(cur, marks_by_pat[pid])
+                committed = True
+            continue
         patient = patient_by_id.get(pid)
         if not patient:
             # voided/filtered patient — not pushable; mark its clinical pushed so it doesn't retry

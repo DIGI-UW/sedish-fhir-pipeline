@@ -170,7 +170,7 @@ class FakeCursor:
             rtype = params[0]
             rows = self.data.get("fhir", {}).get(view, [])
             def _md5(r): return hashlib.md5(r[-2].encode()).hexdigest()
-            res = [r + (_md5(r),) for r in rows
+            res = [r + (_md5(r), (rtype, r[0]) in self.pushed) for r in rows
                    if (rtype, r[0]) not in self.pushed
                    or r[-1] != self.pushed[(rtype, r[0])][0]
                    or _md5(r) != self.pushed[(rtype, r[0])][1]]
@@ -524,3 +524,59 @@ def test_main_reports_failures_so_the_loop_retries(monkeypatch):
     assert L.main() == 1
     monkeypatch.setattr(L, "send", lambda *a, **k: "200")
     assert L.main() == 0
+
+
+def _void_obs(uuid):
+    return json.dumps({"resourceType": "Observation", "id": uuid, "status": "entered-in-error"})
+
+
+def test_is_void_recognises_each_resource_types_marker():
+    assert L.is_void({"resourceType": "Observation", "status": "entered-in-error"})
+    assert L.is_void({"resourceType": "Condition", "verificationStatus": {"coding": [
+        {"system": "http://terminology.hl7.org/CodeSystem/condition-ver-status", "code": "entered-in-error"}]}})
+    assert L.is_void({"resourceType": "Patient", "active": False})
+    assert not L.is_void({"resourceType": "Observation", "status": "final"})
+    assert not L.is_void({"resourceType": "Patient", "active": True})
+    assert not L.is_void({"resourceType": "Condition", "verificationStatus": {"coding": [{"code": "confirmed"}]}})
+
+
+def test_clinical_sends_a_void_of_a_record_already_pushed(monkeypatch):
+    data = {"patients": {"pA": _pat("pA")},
+            "fhir": {"observation": [("o1", "pA", _void_obs("o1"), DT2)]},
+            "pushed": {("observation", "o1"): (DT1, "old-hash")}}
+    sent, _conn, cur = _run_main(monkeypatch, data, clinical_views=["observation"], global_views=[])
+    assert [_bundle_ids(b) for _m, _u, _c, b in sent] == [["Patient/pA", "Observation/o1"]]
+    assert cur.pushed[("observation", "o1")][0] == DT2
+
+
+def test_clinical_marks_without_sending_a_void_of_a_record_never_pushed(monkeypatch):
+    """Every OpenMRS obs edit leaves a voided obs behind. Sending each one the SHR never had would
+    write an entered-in-error resource for nothing, and flood the first load."""
+    data = {"patients": {"pA": _pat("pA")},
+            "fhir": {"observation": [("o1", "pA", _void_obs("o1"), DT1), ("o2", "pA", _obs("o2"), DT1)]}}
+    sent, _conn, cur = _run_main(monkeypatch, data, clinical_views=["observation"], global_views=[])
+    assert [_bundle_ids(b) for _m, _u, _c, b in sent] == [["Patient/pA", "Observation/o2"]]
+    assert ("observation", "o1") in cur.pushed
+
+
+def test_clinical_posts_nothing_when_a_patients_only_change_is_an_unsent_void(monkeypatch):
+    data = {"patients": {"pA": _pat("pA")},
+            "fhir": {"observation": [("o1", "pA", _void_obs("o1"), DT1)]}}
+    sent, _conn, cur = _run_main(monkeypatch, data, clinical_views=["observation"], global_views=[])
+    assert sent == [] and ("observation", "o1") in cur.pushed
+
+
+def test_identity_marks_without_sending_a_voided_patient_never_pushed(monkeypatch):
+    voided = json.dumps({"resourceType": "Patient", "id": "pV", "active": False})
+    data = {"patients": {}, "fhir": {"patient": [("pV", voided, DT1), _pat_row("pA", DT1)]}}
+    sent, _conn, cur = _run_main(monkeypatch, data, clinical_views=[], global_views=[])
+    assert [_bundle_ids(b) for _m, _u, _c, b in sent] == [["Patient/pA"]]
+    assert ("patient", "pV") in cur.pushed
+
+
+def test_identity_sends_a_voided_patient_already_pushed(monkeypatch):
+    voided = json.dumps({"resourceType": "Patient", "id": "pV", "active": False})
+    data = {"patients": {}, "fhir": {"patient": [("pV", voided, DT2)]},
+            "pushed": {("patient", "pV"): (DT1, "old-hash")}}
+    sent, _conn, _cur = _run_main(monkeypatch, data, clinical_views=[], global_views=[])
+    assert [_bundle_ids(b) for _m, _u, _c, b in sent] == [["Patient/pV"]]
